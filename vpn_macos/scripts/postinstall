@@ -4,11 +4,54 @@ if ! grep -q "BuckyVPN" "$TARGET_FILE"; then
     echo 'export PATH="$PATH:/Applications/BuckyVPN.app/Contents/MacOS"' >> "$TARGET_FILE"
 fi
 
+set -e
+
+SCRIPT_DIR="$(cd -- "$(/usr/bin/dirname -- "$0")" && pwd -P)"
 PLIST_PATH="/Library/LaunchDaemons/com.bucky.vpn.plist"
-cp "com.bucky.vpn.plist" "$PLIST_PATH"
+SERVICE="system/com.bucky.vpn"
 
-chown root:wheel "$PLIST_PATH"
-chmod 644 "$PLIST_PATH"
+if [ -d "$PLIST_PATH" ]; then
+    printf 'Cannot replace LaunchDaemon plist at %s because it is a directory.\n' "$PLIST_PATH" >&2
+    exit 1
+fi
 
-sudo launchctl bootout system/com.bucky.vpn
-launchctl load -w "$PLIST_PATH"
+# A new file avoids retaining quarantine from either plist.
+STAGED_PLIST="$(/usr/bin/mktemp "${PLIST_PATH%.plist}.XXXXXXXX")"
+trap '/bin/rm -f -- "$STAGED_PLIST"' EXIT
+/bin/cat "$SCRIPT_DIR/com.bucky.vpn.plist" > "$STAGED_PLIST"
+/usr/bin/plutil -lint "$STAGED_PLIST"
+/usr/sbin/chown root:wheel "$STAGED_PLIST"
+/bin/chmod 0644 "$STAGED_PLIST"
+/bin/mv -fh "$STAGED_PLIST" "$PLIST_PATH"
+
+service_is_registered() {
+    local detail status=0
+    detail="$(/bin/launchctl print "$SERVICE" 2>&1 >/dev/null)" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        113) return 1 ;; # Could not find specified service.
+    esac
+    printf 'Could not query %s (exit %s): %s\n' "$SERVICE" "$status" "$detail" >&2
+    exit "$status"
+}
+
+if service_is_registered; then
+    bootout_status=0
+    bootout_detail="$(/bin/launchctl bootout "$SERVICE" 2>&1)" || bootout_status=$?
+    if [ "$bootout_status" -ne 0 ] && [ "$bootout_status" -ne 36 ]; then
+        printf 'Could not unload %s (exit %s): %s\n' "$SERVICE" "$bootout_status" "$bootout_detail" >&2
+        exit "$bootout_status"
+    fi
+    # bootout can return before launchd has removed the service.
+    attempts_remaining=30
+    while service_is_registered; do
+        if [ "$attempts_remaining" -eq 0 ]; then
+            printf 'Timed out waiting for launchd to remove %s.\n' "$SERVICE" >&2
+            exit 1
+        fi
+        /bin/sleep 1
+        attempts_remaining=$((attempts_remaining - 1))
+    done
+fi
+/bin/launchctl enable "$SERVICE"
+/bin/launchctl bootstrap system "$PLIST_PATH"
